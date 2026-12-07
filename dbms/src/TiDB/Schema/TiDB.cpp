@@ -39,6 +39,7 @@
 #include <algorithm>
 #include <cmath>
 #include <magic_enum.hpp>
+#include <ranges>
 #include <string>
 
 namespace DB
@@ -120,6 +121,7 @@ enum class IndexType
     RTREE = 3,
     HYPO = 4,
     HNSW = 5,
+    NGRAM_BLOOM = 7,
 };
 
 inline tipb::VectorIndexKind toVectorIndexKind(IndexType index_type)
@@ -874,6 +876,11 @@ IndexInfo::IndexInfo(Poco::JSON::Object::Ptr json)
     deserialize(json);
 }
 
+bool IndexInfo::isNGramBloom() const
+{
+    return static_cast<IndexType>(index_type) == IndexType::NGRAM_BLOOM;
+}
+
 Poco::JSON::Object::Ptr IndexInfo::getJSONObject() const
 try
 {
@@ -895,6 +902,8 @@ try
     json->set("idx_cols", cols_array);
     json->set("state", static_cast<Int32>(state));
     json->set("index_type", index_type);
+    if (isNGramBloom())
+        json->set("ngram_gram_size", ngram_gram_size);
     json->set("is_unique", is_unique);
     json->set("is_primary", is_primary);
     json->set("is_invisible", is_invisible);
@@ -939,6 +948,13 @@ try
 
     state = static_cast<SchemaState>(json->getValue<Int32>("state"));
     index_type = json->getValue<Int32>("index_type");
+    ngram_gram_size = 0;
+    if (isNGramBloom())
+    {
+        const auto value = json->get("ngram_gram_size");
+        if (value.isInteger() && !value.isBoolean())
+            ngram_gram_size = json->optValue<Int64>("ngram_gram_size", 0);
+    }
     is_unique = json->getValue<bool>("is_unique");
     is_primary = json->getValue<bool>("is_primary");
     if (json->has("is_invisible"))
@@ -1073,14 +1089,14 @@ try
         {
             auto index_info_json = index_arr->getObject(i);
             IndexInfo index_info(index_info_json);
-            // We only keep the "primary index" or "vector index" in tiflash now
+            // Retain the primary key and indexes maintained by TiFlash.
             if (index_info.is_primary)
             {
                 has_primary_index = true;
                 // always put the primary_index at the front of all index_info
                 index_infos.insert(index_infos.begin(), std::move(index_info));
             }
-            else if (index_info.vector_index != nullptr)
+            else if (index_info.vector_index || index_info.isNGramBloom())
             {
                 index_infos.emplace_back(std::move(index_info));
             }
@@ -1278,6 +1294,87 @@ const ColumnInfo & TableInfo::getColumnInfo(const ColumnID id) const
     throw DB::Exception(
         std::string(__PRETTY_FUNCTION__) + ": Invalidate column id " + std::to_string(id) + " for table " + name,
         DB::ErrorCodes::LOGICAL_ERROR);
+}
+
+static const ColumnInfo * resolveNGramBloomColumn(const IndexInfo & index, const std::vector<ColumnInfo> & columns)
+{
+    if (!index.isNGramBloom() || index.idx_cols.size() != 1)
+        return nullptr;
+    const auto & ref = index.idx_cols.front();
+    if (ref.offset < 0 || static_cast<size_t>(ref.offset) >= columns.size())
+        return nullptr;
+    const auto & column = columns[ref.offset];
+    if (column.id <= 0 || column.name != ref.name || column.hasGeneratedColumnFlag())
+        return nullptr;
+    return &column;
+}
+
+NGramBloomIndexes TableInfo::getNGramBloomIndexes() const
+{
+    NGramBloomIndexes result;
+    for (const auto & index : index_infos)
+    {
+        if (const auto * column = resolveNGramBloomColumn(index, columns))
+            result.emplace_back(column->id, index);
+    }
+    return result;
+}
+
+std::optional<std::vector<IndexInfo>> TableInfo::mergeNGramBloomIndexes(const NGramBloomIndexes & indexes) const
+{
+    std::vector<IndexInfo> projected;
+    for (const auto & [column_id, index] : indexes)
+    {
+        const auto column = std::ranges::find(columns, column_id, &ColumnInfo::id);
+        if (column == columns.end() || column->hasGeneratedColumnFlag())
+            continue;
+        auto & ref = projected.emplace_back(index).idx_cols.front();
+        ref.offset = static_cast<Int32>(column - columns.begin());
+        ref.name = column->name;
+    }
+
+    const auto definition = [](const IndexInfo & idx) {
+        return std::tie(
+            idx.id,
+            idx.idx_name,
+            idx.idx_cols,
+            idx.state,
+            idx.ngram_gram_size,
+            idx.is_unique,
+            idx.is_primary,
+            idx.is_invisible,
+            idx.is_global);
+    };
+    if (std::ranges::equal(
+            index_infos | std::views::filter(&IndexInfo::isNGramBloom),
+            projected,
+            {},
+            definition,
+            definition))
+        return std::nullopt;
+    std::vector<IndexInfo> merged;
+    std::ranges::remove_copy_if(index_infos, std::back_inserter(merged), &IndexInfo::isNGramBloom);
+    std::move(projected.begin(), projected.end(), std::back_inserter(merged));
+    return merged;
+}
+
+DB::NGramBloomColumnSizes TableInfo::getNGramBloomColumns() const
+{
+    DB::NGramBloomColumnSizes result;
+    for (const auto & idx : index_infos)
+    {
+        const auto * column = resolveNGramBloomColumn(idx, columns);
+        if (!column || idx.state != StatePublic || idx.is_invisible || idx.idx_cols.front().length != -1)
+            continue;
+        const UInt8 size
+            = DB::isSupportedNGramBloomGramSize(idx.ngram_gram_size) ? static_cast<UInt8>(idx.ngram_gram_size) : 0;
+        const auto [it, inserted] = result.try_emplace(column->id, size);
+        // A DMFile has one summary per column. Keep conflicting definitions disabled in either order.
+        if (!inserted && it->second != size)
+            it->second = 0;
+    }
+    std::erase_if(result, [](const auto & column) { return column.second == 0; });
+    return result;
 }
 
 std::optional<std::reference_wrapper<const ColumnInfo>> TableInfo::getPKHandleColumn() const

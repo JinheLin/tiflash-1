@@ -112,6 +112,7 @@ void SchemaBuilder<Getter, NameMapper>::applyCreateTable(
     // Because `applyPartitionDiffOnLogicalTable` need the logical table for comparing
     // the latest partitioning and the local partitioning in table info to apply the changes.
     applyCreateStorageInstance(database_id, table_info, get_by_mvcc, action);
+    refreshPhysicalNGramBloomIndexes(table_info->id, *table_info);
 
     // Register the partition_id -> logical_table_id mapping
     for (const auto & part_def : table_info->partition.definitions)
@@ -356,6 +357,16 @@ void SchemaBuilder<Getter, NameMapper>::applyDiff(const SchemaDiff & diff)
         applyExchangeTablePartition(diff);
         break;
     }
+    case SchemaActionType::AddNGramBloomIndex:
+    case SchemaActionType::DropIndex:
+    case SchemaActionType::DropIndexes:
+    case SchemaActionType::RenameIndex:
+    case SchemaActionType::AlterIndexVisibility:
+    case SchemaActionType::ActionMultiSchemaChange:
+    {
+        refreshNGramBloomIndexes(getter.getTableInfo(diff.schema_id, diff.table_id, false));
+        break;
+    }
     case SchemaActionType::SetTiFlashReplica:
     case SchemaActionType::UpdateTiFlashReplicaStatus:
     {
@@ -371,13 +382,43 @@ void SchemaBuilder<Getter, NameMapper>::applyDiff(const SchemaDiff & diff)
         else
         {
             // >= SchemaActionType::MaxRecognizedType
-            // log down the Int8 value directly
+            // Log the numeric action for newer TiDB versions.
             LOG_ERROR(log, "Unsupported change type: {}, diff_version={}", fmt::underlying(diff.type), diff.version);
         }
 
         break;
     }
     }
+}
+
+template <typename Getter, typename NameMapper>
+void SchemaBuilder<Getter, NameMapper>::refreshNGramBloomIndexes(const TableInfoPtr & table_info)
+{
+    if (!table_info)
+        return;
+    // DDL may change only indexes. A table with no subsequent writes still
+    // needs to publish the new definition to its readers and background merges.
+    refreshPhysicalNGramBloomIndexes(table_info->id, *table_info);
+    if (table_info->isLogicalPartitionTable())
+    {
+        for (const auto & def : table_info->partition.definitions)
+            refreshPhysicalNGramBloomIndexes(def.id, *table_info);
+    }
+}
+
+template <typename Getter, typename NameMapper>
+void SchemaBuilder<Getter, NameMapper>::refreshPhysicalNGramBloomIndexes(
+    TableID physical_id,
+    const TableInfo & table_info)
+{
+    auto storage = context.getTMTContext().getStorages().get(keyspace_id, physical_id);
+    if (!storage)
+        return;
+    auto lock = storage->lockForAlter(getThreadNameAndID());
+    // During EXCHANGE PARTITION the remote partition may still be a different local table.
+    const auto owner = physical_id == table_info.id ? table_info.belonging_table_id : table_info.id;
+    if (!storage->isTombstone() && storage->getTableInfo().belonging_table_id == owner)
+        storage->alterNGramBloomIndexes(lock, table_info, context, getter.read_tso);
 }
 
 template <typename Getter, typename NameMapper>
@@ -444,13 +485,11 @@ void SchemaBuilder<Getter, NameMapper>::updateTiFlashReplicaNumOnStorage(
     const ManageableStoragePtr & storage,
     const TiDB::TableInfoPtr & table_info)
 {
-    auto local_logical_storage_table_info = storage->getTableInfo(); // copy
-    // Check whether replica_count and available changed
-    if (const auto & local_logical_storage_replica_info = local_logical_storage_table_info.replica_info;
-        local_logical_storage_replica_info.count == table_info->replica_info.count
-        && local_logical_storage_replica_info.available == table_info->replica_info.available)
     {
-        return; // nothing changed
+        auto lock = storage->lockStructureForShare(getThreadNameAndID());
+        const auto & local = storage->getTableInfo().replica_info;
+        if (local.count == table_info->replica_info.count && local.available == table_info->replica_info.available)
+            return;
     }
 
     size_t old_replica_count = 0;
@@ -497,6 +536,7 @@ void SchemaBuilder<Getter, NameMapper>::updateTiFlashReplicaNumOnStorage(
 
     {
         auto alter_lock = storage->lockForAlter(getThreadNameAndID());
+        auto local_logical_storage_table_info = storage->getTableInfo();
         old_replica_count = local_logical_storage_table_info.replica_info.count;
         new_replica_count = table_info->replica_info.count;
         // Only update the replica info, do not change other fields. Or it may
@@ -561,7 +601,10 @@ void SchemaBuilder<Getter, NameMapper>::applyPartitionDiffOnLogicalTable(
     const TableInfoPtr & table_info,
     const ManageableStoragePtr & storage)
 {
-    const auto & local_table_info = storage->getTableInfo();
+    const auto local_table_info = [&] {
+        auto lock = storage->lockStructureForShare(getThreadNameAndID());
+        return storage->getTableInfo();
+    }();
     // ALTER TABLE t PARTITION BY ... may turn a non-partition table into partition table
     // with some partition ids in `partition.adding_definitions`/`partition.definitions`
     // and `partition.dropping_definitions`. We need to create those partitions.
@@ -607,12 +650,6 @@ void SchemaBuilder<Getter, NameMapper>::applyPartitionDiffOnLogicalTable(
         return;
     }
 
-    // Copy the local table info and update fields on the copy
-    auto updated_table_info = local_table_info;
-    updated_table_info.is_partition_table = true;
-    updated_table_info.belonging_table_id = table_info->belonging_table_id;
-    updated_table_info.partition = table_info->partition;
-
     /// Apply changes to physical tables.
     auto reason = fmt::format("ApplyPartitionDiff-logical_table_id={}", local_table_info.id);
     for (const auto & local_def : local_defs)
@@ -627,11 +664,15 @@ void SchemaBuilder<Getter, NameMapper>::applyPartitionDiffOnLogicalTable(
     {
         if (!local_part_id_set.contains(new_def.id))
         {
-            table_id_map.emplacePartitionTableID(new_def.id, updated_table_info.id);
+            table_id_map.emplacePartitionTableID(new_def.id, local_table_info.id);
         }
     }
 
     auto alter_lock = storage->lockForAlter(getThreadNameAndID());
+    auto updated_table_info = storage->getTableInfo();
+    updated_table_info.is_partition_table = true;
+    updated_table_info.belonging_table_id = table_info->belonging_table_id;
+    updated_table_info.partition = table_info->partition;
     storage->alterSchemaChange(
         alter_lock,
         updated_table_info,
@@ -1419,6 +1460,7 @@ void SchemaBuilder<Getter, NameMapper>::syncAllSchema()
                 // sent to TiFlash, TiFlash can create the instance by `applyTable` with force==true in the
                 // related process.
                 applyCreateStorageInstance(db_info->id, table_info, false, "SyncAllSchema");
+                refreshNGramBloomIndexes(table_info);
                 if (table_info->isLogicalPartitionTable())
                 {
                     for (const auto & part_def : table_info->partition.definitions)
@@ -1708,6 +1750,8 @@ bool SchemaBuilder<Getter, NameMapper>::applyTable(
         // Create the instance with the latest table info
         // If the table info is get by mvcc, it means the table is actually in "dropped" status
         applyCreateStorageInstance(database_id, table_info, get_by_mvcc, "ApplyTable");
+        // Order the index definition from this first read, including when another request created the storage.
+        refreshPhysicalNGramBloomIndexes(physical_table_id, *table_info);
         return true;
     }
 
