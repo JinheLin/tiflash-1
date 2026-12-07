@@ -13,7 +13,10 @@
 // limitations under the License.
 
 #include <Columns/ColumnArray.h>
+#include <Common/Checksum.h>
 #include <Common/FailPoint.h>
+#include <Common/ProfileEvents.h>
+#include <Common/UTF8Helpers.h>
 #include <Core/ColumnWithTypeAndName.h>
 #include <IO/BaseFile/PosixRandomAccessFile.h>
 #include <IO/BaseFile/PosixWritableFile.h>
@@ -41,7 +44,14 @@
 
 #include <algorithm>
 #include <magic_enum.hpp>
+#include <random>
 #include <vector>
+
+namespace ProfileEvents
+{
+extern const Event DMFileNGramBloomReadBytes;
+extern const Event WriteBufferFromFileDescriptorWrite;
+} // namespace ProfileEvents
 namespace DB
 {
 namespace ErrorCodes
@@ -2125,6 +2135,193 @@ try
                 createColumn<String>(std::vector<String>(num_rows_write, "hello")),
             }));
     }
+}
+CATCH
+
+namespace
+{
+std::unique_ptr<DMFileWriter> ngramWriter(
+    const DMFilePtr & file,
+    const ColumnDefines & columns,
+    Context & context,
+    const NGramBloomColumnSizes & indexed_columns)
+{
+    const auto & settings = context.getSettingsRef();
+    return std::make_unique<DMFileWriter>(
+        file,
+        columns,
+        context.getFileProvider(),
+        context.getWriteLimiter(),
+        DMFileWriter::Options{
+            CompressionSettings(settings.dt_compression_method, settings.dt_compression_level),
+            settings.min_compress_block_size,
+            settings.max_compress_block_size,
+            indexed_columns});
+}
+
+void writeNGramPack(DMFileWriter & writer, const ColumnDefine & label, Int64 start, const Strings & values)
+{
+    auto block = DMTestEnv::prepareSimpleWriteBlock(start, start + values.size(), false);
+    auto column = label.type->createColumn();
+    for (const auto & value : values)
+        column->insert(Field(value));
+    block.insert(ColumnWithTypeAndName{std::move(column), label.type, label.name, label.id});
+    writer.write(block, {});
+}
+
+Strings saturatedNGramPack()
+{
+    Strings values(8192);
+    std::mt19937_64 random(11390);
+    for (auto & value : values)
+        for (size_t i = 0; i < 64; ++i)
+        {
+            char bytes[4];
+            size_t length = 0;
+            UTF8::utf8Encode(bytes, length, 0x4e00 + random() % 8192);
+            value.append(bytes, length);
+        }
+    return values;
+}
+
+} // namespace
+
+TEST_F(DMFileMetaV2Test, NGramBloomChecksumFrames)
+try
+{
+    auto cols = DMTestEnv::getDefaultColumns();
+    const ColumnDefine label(2, "label", typeFromString("String"));
+    cols->push_back(label);
+    reload(cols);
+    dm_file = DMFile::create(2, parent_path, std::nullopt, 128 * 1024, 16 * 1024 * 1024, NullspaceID, DMFileFormat::V3);
+    auto writer = ngramWriter(dm_file, *cols, dbContext(), {{label.id, 3}});
+    writer->finalize();
+    auto empty = restoreDMFile();
+    ASSERT_FALSE(empty->getConfiguration());
+    EXPECT_FALSE(empty->loadNGramBloomFilter(label.id, 3, dbContext().getFileProvider(), nullptr));
+    EXPECT_EQ(static_cast<const DMFileMetaV2 &>(*empty->getMeta()).merged_sub_file_infos.count("2.ngb"), 0);
+
+    const DMChecksumConfig config({}, 32, ChecksumAlgo::CRC32);
+    dm_file = DMFile::create(3, parent_path, config, 128 * 1024, 16 * 1024 * 1024, NullspaceID, DMFileFormat::V3);
+    writer = ngramWriter(dm_file, *cols, dbContext(), {{label.id, 3}});
+    writeNGramPack(*writer, label, 0, {"a needle spans multiple checksum frames"});
+    writeNGramPack(*writer, label, 1, {"ordinary"});
+    writer->finalize();
+    auto restored = restoreDMFile();
+    auto packs = restored->loadNGramBloomFilter(label.id, 3, dbContext().getFileProvider(), nullptr);
+    ASSERT_TRUE(packs);
+    ASSERT_EQ(packs->size(), 2);
+    ASSERT_TRUE((*packs)[0]);
+    ASSERT_TRUE((*packs)[1]);
+    ASSERT_GT((*packs)[0]->bytes.size(), config.getChecksumFrameLength());
+    EXPECT_LT((*packs)[1]->params.logical_bytes, (*packs)[0]->params.logical_bytes);
+    auto grams = NGramBloomFilter::compilePattern("%needle%", '\\', 3);
+    EXPECT_TRUE((*packs)[0]->mayMatch(grams));
+    EXPECT_FALSE((*packs)[1]->mayMatch(grams));
+}
+CATCH
+
+TEST_F(DMFileMetaV2Test, NGramBloomBatchesSmallPacks)
+try
+{
+    auto cols = DMTestEnv::getDefaultColumns();
+    const ColumnDefine label(2, "label", typeFromString("String"));
+    cols->push_back(label);
+    reload(cols);
+    constexpr size_t packs = 1024;
+    auto writer = ngramWriter(dm_file, *cols, dbContext(), {{label.id, 3}});
+    for (size_t i = 0; i < packs; ++i)
+        writeNGramPack(*writer, label, i, {""});
+    const auto before = ProfileEvents::get(ProfileEvents::WriteBufferFromFileDescriptorWrite);
+    writer->finalize();
+    // Include ordinary column finalization and metadata writes in the batching bound.
+    EXPECT_LT(ProfileEvents::get(ProfileEvents::WriteBufferFromFileDescriptorWrite) - before, packs / 2);
+    const auto restored = restoreDMFile()->loadNGramBloomFilter(label.id, 3, dbContext().getFileProvider(), nullptr);
+    ASSERT_TRUE(restored);
+    ASSERT_EQ(restored->size(), packs);
+    for (const auto & payload : *restored)
+    {
+        ASSERT_TRUE(payload);
+        ASSERT_EQ(payload->bytes, (std::vector<UInt8>{0}));
+    }
+}
+CATCH
+
+TEST_P(DMFileTest, NGramBloomRoundTrip)
+try
+{
+    auto cols = DMTestEnv::getDefaultColumns();
+    const ColumnDefine label(2, "label", typeFromString("Nullable(String)"));
+    cols->push_back(label);
+    reload(cols);
+
+    const auto provider = dbContext().getFileProvider();
+    const auto & settings = dbContext().getSettingsRef();
+    DMFileWriter writer(
+        dm_file,
+        *cols,
+        provider,
+        dbContext().getWriteLimiter(),
+        DMFileWriter::Options{
+            CompressionSettings(settings.dt_compression_method, settings.dt_compression_level),
+            settings.min_compress_block_size,
+            settings.max_compress_block_size,
+            {{label.id, 3}}});
+    const Strings values{"My-Network-Äbc", "unrelated", String(NGramBloomFilter::MaxValueBytes + 1, 'z')};
+    for (size_t i = 0; i < values.size(); ++i)
+    {
+        auto block = DMTestEnv::prepareSimpleWriteBlock(2 * i, 2 * i + 2, false);
+        auto column = label.type->createColumn();
+        column->insert(Field(values[i]));
+        column->insertDefault();
+        block.insert(ColumnWithTypeAndName{std::move(column), label.type, label.name, label.id});
+        writer.write(block, {});
+    }
+    writer.finalize();
+    auto restored = restoreDMFile();
+    ASSERT_FALSE(restored->loadNGramBloomFilter(EXTRA_HANDLE_COLUMN_ID, 3, provider, nullptr));
+    auto packs = restored->loadNGramBloomFilter(label.id, 3, provider, nullptr);
+    if (GetParam() != DMFileMode::DirectoryMetaV2)
+    {
+        ASSERT_FALSE(packs);
+        return;
+    }
+
+    ASSERT_TRUE(packs);
+    ASSERT_EQ(values.size(), packs->size());
+    const auto grams = NGramBloomFilter::compilePattern("%network%", '\\', 3);
+    ASSERT_FALSE(grams.empty());
+    ASSERT_TRUE((*packs)[0]);
+    ASSERT_TRUE((*packs)[1]);
+    EXPECT_TRUE((*packs)[0]->mayMatch(grams));
+    EXPECT_TRUE((*packs)[0]->mayMatch(NGramBloomFilter::compilePattern("%äbc%", '\\', 3)));
+    EXPECT_FALSE((*packs)[1]->mayMatch(grams));
+    EXPECT_FALSE((*packs)[2]); // Value exceeded the input budget.
+}
+CATCH
+
+TEST_P(DMFileTest, NGramBloomSaturatedPacksOmitted)
+try
+{
+    if (GetParam() != DMFileMode::DirectoryMetaV2)
+        return;
+    auto cols = DMTestEnv::getDefaultColumns();
+    const ColumnDefine label(2, "label", typeFromString("Nullable(String)"));
+    cols->push_back(label);
+    reload(cols);
+    auto writer = ngramWriter(dm_file, *cols, dbContext(), {{label.id, 3}});
+    const auto values = saturatedNGramPack();
+    writeNGramPack(*writer, label, 0, values);
+    writeNGramPack(*writer, label, values.size(), values);
+    writer->finalize();
+
+    auto restored = restoreDMFile();
+    const auto & meta = static_cast<const DMFileMetaV2 &>(*restored->getMeta());
+    EXPECT_EQ(meta.merged_sub_file_infos.count(fmt::format("{}.ngb", label.id)), 0);
+    const auto before = ProfileEvents::get(ProfileEvents::DMFileNGramBloomReadBytes);
+    for (size_t i = 0; i < 3; ++i)
+        EXPECT_FALSE(restored->loadNGramBloomFilter(label.id, 3, dbContext().getFileProvider(), nullptr));
+    EXPECT_EQ(ProfileEvents::get(ProfileEvents::DMFileNGramBloomReadBytes), before);
 }
 CATCH
 
