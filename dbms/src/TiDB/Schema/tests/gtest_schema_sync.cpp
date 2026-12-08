@@ -1320,6 +1320,515 @@ try
 }
 CATCH
 
+TEST_F(SchemaSyncTest, NGramBloomExchangeThenUnset)
+try
+{
+    NGramBloomExchange tables(*this, global_ctx, /*configured=*/true);
+    tables.builder.applyDiff(tables.exchangeInTiDB());
+    tables.table("pt").tiflash_ngram_bloom.clear();
+    tables.getter.read_tso = 300;
+    tables.replayDDL(tables.logical);
+    tables.checkAfterExchange({}, tables.trigram);
+}
+CATCH
+
+TEST_F(SchemaSyncTest, NGramBloomExchangeThenSet)
+try
+{
+    NGramBloomExchange tables(*this, global_ctx, /*configured=*/false);
+    tables.builder.applyDiff(tables.exchangeInTiDB());
+    tables.table("pt").tiflash_ngram_bloom = tables.trigram;
+    tables.getter.read_tso = 300;
+    tables.replayDDL(tables.logical);
+    tables.checkAfterExchange(tables.trigram, {});
+}
+CATCH
+
+TEST_F(SchemaSyncTest, NGramBloomExchangeDifferentConfigurations)
+try
+{
+    NGramBloomExchange tables(*this, global_ctx, true);
+    const NGramBloomColumnSizes bigram{{tables.table("nt").columns.front().id, 2}};
+    tables.table("nt").tiflash_ngram_bloom = bigram;
+    tables.replayDDL(tables.incoming);
+    tables.getter.read_tso = 300;
+    tables.builder.applyDiff(tables.exchangeInTiDB());
+    tables.checkAfterExchange(tables.trigram, bigram);
+
+    // Only the partitioned table is configured when the same IDs are exchanged back.
+    tables.table("nt").tiflash_ngram_bloom.clear();
+    tables.getter.read_tso = 400;
+    tables.replayDDL(tables.outgoing);
+    std::swap(tables.incoming, tables.outgoing);
+    tables.getter.read_tso = 500;
+    tables.builder.applyDiff(tables.exchangeInTiDB());
+    tables.checkAfterExchange(tables.trigram, {});
+}
+CATCH
+
+TEST_F(SchemaSyncTest, NGramBloomExchangeAfterBothUnsetsInOneBatch)
+try
+{
+    NGramBloomExchange tables(*this, global_ctx, /*configured=*/true);
+    tables.table("nt").tiflash_ngram_bloom.clear();
+    tables.table("pt").tiflash_ngram_bloom.clear();
+    const auto exchange = tables.exchangeInTiDB();
+    // All three diffs share the final snapshot, in which the original standalone ID is already a partition.
+    tables.replayDDL(tables.incoming);
+    tables.replayDDL(tables.logical);
+    // The final partition list is ahead of the local mapping. Do not publish to the standalone table yet.
+    tables.checkConfig(tables.incoming, tables.trigram);
+    tables.builder.applyDiff(exchange);
+    tables.checkAfterExchange({}, {});
+}
+CATCH
+
+TEST_F(SchemaSyncTest, NGramBloomExchangeTwiceAcrossDatabasesInOneBatch)
+try
+{
+    NGramBloomExchange tables(*this, global_ctx, /*configured=*/true, /*cross_database=*/true);
+    const auto first = tables.exchangeInTiDB();
+    std::swap(tables.incoming, tables.outgoing);
+    const auto second = tables.exchangeInTiDB();
+    tables.table("pt").tiflash_ngram_bloom.clear();
+
+    // The first exchange's incoming partition is already back in the other database in this snapshot.
+    tables.builder.applyDiff(first);
+    EXPECT_FALSE(mustGetSyncedTable(tables.outgoing)->isTombstone());
+    tables.checkConfig(tables.outgoing, tables.trigram);
+    tables.builder.applyDiff(second);
+    tables.replayDDL(tables.logical);
+    tables.checkAfterExchange({}, tables.trigram);
+    EXPECT_TRUE(getTiFlashDatabase(tables.nt_db)
+                    ->isTableExist(global_ctx, mustGetSyncedTable(tables.outgoing)->getTableName()));
+    EXPECT_TRUE(
+        getTiFlashDatabase(tables.db)->isTableExist(global_ctx, mustGetSyncedTable(tables.incoming)->getTableName()));
+}
+CATCH
+
+TEST_F(SchemaSyncTest, NGramBloomExchangeColdFullSync)
+try
+{
+    NGramBloomExchange tables(*this, global_ctx, /*configured=*/true);
+    tables.builder.applyDiff(tables.exchangeInTiDB());
+    ASSERT_EQ(mustGetSyncedTable(tables.incoming)->getTableInfo().belonging_table_id, InvalidTableID);
+    ASSERT_EQ(mustGetSyncedTable(tables.outgoing)->getTableInfo().belonging_table_id, tables.logical);
+
+    // Both writers still use trigrams. The cold sync must resolve each ID against its new owner.
+    tables.table("pt").tiflash_ngram_bloom.clear();
+    auto & nt = tables.table("nt");
+    nt.tiflash_ngram_bloom = {{nt.columns.front().id, 2}};
+    tables.getter.read_tso = 300;
+    tables.mapping.clear();
+    tables.builder.syncAllSchema();
+    tables.checkAfterExchange({}, {{nt.columns.front().id, 2}});
+}
+CATCH
+
+class NGramBloomRenameTest
+    : public SchemaSyncTest
+    , public testing::WithParamInterface<UInt8>
+{
+protected:
+    void renameTables(bool partition_first);
+
+    void checkTable(NGramBloomExchange & tables, const TiDB::TableInfo & info, DatabaseID db_id)
+    {
+        auto check = [&](TableID id) {
+            SCOPED_TRACE(id);
+            EXPECT_EQ(tables.mapping.findDatabaseIDAndLogicalTableID(id), std::make_tuple(true, db_id, info.id));
+            auto storage = mustGetSyncedTable(id);
+            EXPECT_EQ(storage->getDatabaseName(), fmt::format("db_{}", db_id));
+            EXPECT_EQ(storage->getTableInfo().tiflash_ngram_bloom, info.tiflash_ngram_bloom);
+            tables.checkConfig(id, info.getNGramBloomColumns());
+        };
+        check(info.id);
+        for (const auto & part : info.partition.definitions)
+            check(part.id);
+    }
+
+    TiDB::TableInfo afterDDL(TiDB::TableInfo info)
+    {
+        if (GetParam() == 0)
+            info.tiflash_ngram_bloom.clear();
+        else
+            info.tiflash_ngram_bloom = {{info.columns.front().id, GetParam()}};
+        return info;
+    }
+};
+
+void NGramBloomRenameTest::renameTables(bool partition_first)
+try
+{
+    const auto target = MockTiDB::instance().newDataBase("target");
+    NGramBloomExchange tables(*this, global_ctx, GetParam() != 3);
+    const auto nt = afterDDL(tables.table("nt"));
+    const auto pt = afterDDL(tables.table("pt"));
+    NGramMetadataService service;
+    service.current[service.tableKey(target, nt.id)] = nt.serialize();
+    service.current[service.tableKey(target, pt.id)] = pt.serialize();
+    service.start();
+    SchemaGetter getter(&service.cluster, 300, NullspaceID);
+    SchemaBuilder<SchemaGetter, SchemaNameMapper> builder(getter, global_ctx, tables.databases, tables.mapping);
+
+    for (auto id : {nt.id, pt.id})
+    {
+        SchemaDiff config{};
+        config.type = SchemaActionType::ModifyTiFlashNgramBloom;
+        config.schema_id = tables.db_id;
+        config.table_id = id;
+        builder.applyDiff(config);
+    }
+    checkTable(tables, tables.table("nt"), tables.db_id);
+    checkTable(tables, tables.table("pt"), tables.db_id);
+
+    // TiDB's SetSchemaDiffForRenameTables puts only the subsequent tables in affected_opts.
+    SchemaDiff rename{};
+    rename.type = SchemaActionType::RenameTables;
+    rename.old_schema_id = tables.db_id;
+    rename.schema_id = target;
+    rename.table_id = partition_first ? pt.id : nt.id;
+    auto & second = rename.affected_opts.emplace_back();
+    second.old_schema_id = tables.db_id;
+    second.schema_id = target;
+    second.table_id = partition_first ? nt.id : pt.id;
+    second.old_table_id = second.table_id;
+#ifndef NDEBUG
+    {
+        // Fail the first configuration publication after its rename. The second table must still be in the source database.
+        FailPointHelper::enableFailPoint(FailPoints::exception_before_ngram_metadata_persist);
+        SCOPE_EXIT({ FailPointHelper::disableFailPoint(FailPoints::exception_before_ngram_metadata_persist); });
+        EXPECT_THROW(builder.applyDiff(rename), DB::Exception);
+        checkTable(tables, tables.table("nt"), partition_first ? tables.db_id : target);
+        checkTable(tables, tables.table("pt"), partition_first ? target : tables.db_id);
+    }
+#endif
+    const auto reads = service.snapshot_reads.load();
+    builder.applyDiff(rename);
+    checkTable(tables, nt, target);
+    checkTable(tables, pt, target);
+    EXPECT_EQ(service.snapshot_reads.load(), reads + 2);
+
+    // Older versions repeated the first table. Replaying the same rename must still read each table once.
+    auto first = second;
+    first.table_id = rename.table_id;
+    first.old_table_id = rename.table_id;
+    rename.affected_opts.insert(rename.affected_opts.begin(), first);
+    builder.applyDiff(rename);
+    EXPECT_EQ(service.snapshot_reads.load(), reads + 4);
+    EXPECT_EQ(service.historical_reads.load(), 0);
+    checkTable(tables, nt, target);
+    checkTable(tables, pt, target);
+}
+CATCH
+
+TEST_P(NGramBloomRenameTest, RenameTables)
+{
+    renameTables(/*partition_first=*/false);
+}
+
+TEST_P(NGramBloomRenameTest, RenameTablesPartitionFirst)
+{
+    renameTables(/*partition_first=*/true);
+}
+
+TEST_P(NGramBloomRenameTest, RenameTablesSingleEntriesAndReturn)
+try
+{
+    const auto middle = MockTiDB::instance().newDataBase("middle");
+    NGramBloomExchange tables(*this, global_ctx, GetParam() != 3, /*cross_database=*/true);
+    const auto & initial = tables.table("nt");
+    const auto nt = afterDDL(initial);
+    const auto pt = afterDDL(tables.table("pt"));
+    NGramMetadataService service;
+    service.current[service.tableKey(tables.db_id, nt.id)] = nt.serialize();
+    service.current[service.tableKey(tables.nt_db_id, pt.id)] = pt.serialize();
+    service.history_key = service.tableKey(middle, nt.id);
+    service.latest_info = nt.serialize();
+    service.start();
+    SchemaGetter getter(&service.cluster, 300, NullspaceID);
+    SchemaBuilder<SchemaGetter, SchemaNameMapper> builder(getter, global_ctx, tables.databases, tables.mapping);
+
+    SchemaDiff top_only{};
+    top_only.type = SchemaActionType::RenameTables;
+    top_only.table_id = pt.id;
+    top_only.schema_id = tables.nt_db_id;
+    builder.applyDiff(top_only);
+    checkTable(tables, pt, tables.nt_db_id);
+
+    SchemaDiff list_only{};
+    list_only.type = SchemaActionType::RenameTables;
+    auto & move = list_only.affected_opts.emplace_back();
+    move.table_id = nt.id;
+    move.schema_id = middle;
+    builder.applyDiff(list_only);
+    EXPECT_FALSE(tables.mapping.tableIDInTwoMaps(0));
+    checkTable(tables, initial, middle);
+    EXPECT_EQ(service.snapshot_reads.load(), 2);
+
+    // A later move back to the top-level destination is a real rename, even for the same table ID.
+    SchemaDiff round_trip = list_only;
+    round_trip.table_id = nt.id;
+    round_trip.schema_id = tables.db_id;
+    auto & back = round_trip.affected_opts.emplace_back();
+    back.table_id = nt.id;
+    back.schema_id = tables.db_id;
+    builder.applyDiff(round_trip);
+    EXPECT_EQ(service.snapshot_reads.load(), 5);
+    EXPECT_EQ(service.historical_reads.load(), 2);
+    checkTable(tables, nt, tables.db_id);
+}
+CATCH
+
+TEST_P(NGramBloomRenameTest, RenamePartitionedTableAfterConfigDDL)
+try
+{
+    NGramBloomExchange tables(*this, global_ctx, GetParam() != 3, /*cross_database=*/true);
+    const auto & pt = tables.table("pt");
+    const auto final_info = afterDDL(pt);
+    NGramMetadataService service;
+    service.current[service.tableKey(tables.nt_db_id, pt.id)] = final_info.serialize();
+    service.start();
+    SchemaGetter getter(&service.cluster, 300, NullspaceID);
+    SchemaBuilder<SchemaGetter, SchemaNameMapper> builder(getter, global_ctx, tables.databases, tables.mapping);
+    SchemaDiff diff{};
+    diff.type = SchemaActionType::ModifyTiFlashNgramBloom;
+    diff.schema_id = tables.db_id;
+    diff.table_id = pt.id;
+    builder.applyDiff(diff);
+    checkTable(tables, pt, tables.db_id);
+
+    diff.type = SchemaActionType::RenameTable;
+    diff.schema_id = tables.nt_db_id;
+    builder.applyDiff(diff);
+    checkTable(tables, final_info, tables.nt_db_id);
+    EXPECT_EQ(service.snapshot_reads.load(), 2);
+}
+CATCH
+
+TEST_P(NGramBloomRenameTest, RenameTableViaHistory)
+try
+{
+    NGramBloomExchange tables(*this, global_ctx, GetParam() != 3, /*cross_database=*/true);
+    const auto middle = tables.mock.newDataBase("middle");
+    tables.builder.syncAllSchema();
+    const auto & initial = tables.table("nt");
+    const auto final_info = afterDDL(initial);
+    auto historical = initial;
+    historical.tiflash_ngram_bloom = {{initial.columns.front().id, 2}};
+
+    NGramMetadataService service;
+    service.history_key = service.tableKey(middle, initial.id);
+    service.latest_info = historical.serialize();
+    service.current[service.tableKey(tables.db_id, initial.id)] = final_info.serialize();
+    service.start();
+    SchemaGetter getter(&service.cluster, 300, NullspaceID);
+    SchemaBuilder<SchemaGetter, SchemaNameMapper> builder(getter, global_ctx, tables.databases, tables.mapping);
+    SchemaDiff diff{};
+    diff.type = SchemaActionType::ModifyTiFlashNgramBloom;
+    diff.schema_id = tables.nt_db_id;
+    diff.table_id = initial.id;
+    builder.applyDiff(diff);
+
+    diff.type = SchemaActionType::RenameTable;
+    diff.schema_id = middle;
+    builder.applyDiff(diff);
+    // The intermediate database has only a historical bigram definition. Keep the original configuration until the final rename.
+    checkTable(tables, initial, middle);
+    EXPECT_EQ(service.snapshot_reads.load(), 2);
+    diff.schema_id = tables.db_id;
+#ifndef NDEBUG
+    {
+        FailPointHelper::enableFailPoint(FailPoints::exception_before_ngram_metadata_persist);
+        SCOPE_EXIT({ FailPointHelper::disableFailPoint(FailPoints::exception_before_ngram_metadata_persist); });
+        EXPECT_THROW(builder.applyDiff(diff), DB::Exception);
+        // Rename succeeded, so replay must refresh even if the table is already at the destination.
+        checkTable(tables, initial, tables.db_id);
+    }
+#endif
+    const auto reads = service.snapshot_reads.load();
+    builder.applyDiff(diff);
+    checkTable(tables, final_info, tables.db_id);
+    EXPECT_EQ(service.snapshot_reads.load(), reads + 1);
+    EXPECT_EQ(service.historical_reads.load(), 1);
+}
+CATCH
+
+TEST_P(NGramBloomRenameTest, RecoverTableAfterConfigDDL)
+try
+{
+    NGramBloomExchange tables(*this, global_ctx, GetParam() != 3);
+    NGramMetadataService absent;
+    absent.start();
+    SchemaGetter getter(&absent.cluster, 200, NullspaceID);
+    SchemaBuilder<SchemaGetter, SchemaNameMapper> dropper(getter, global_ctx, tables.databases, tables.mapping);
+    SchemaDiff diff{};
+    diff.schema_id = tables.db_id;
+    for (const auto * name : {"pt", "nt"})
+    {
+        diff.table_id = tables.table(name).id;
+        diff.type = SchemaActionType::ModifyTiFlashNgramBloom;
+        dropper.applyDiff(diff);
+        diff.type = SchemaActionType::DropTable;
+        dropper.applyDiff(diff);
+    }
+    ASSERT_EQ(absent.snapshot_reads.load(), 2);
+    for (auto id : {tables.logical, tables.incoming, tables.outgoing, tables.unchanged})
+        ASSERT_TRUE(mustGetSyncedTable(id)->isTombstone());
+    NGramMetadataService current;
+    const auto pt = afterDDL(tables.table("pt"));
+    const auto nt = afterDDL(tables.table("nt"));
+    for (const auto * info : {&pt, &nt})
+        current.current[current.tableKey(tables.db_id, info->id)] = info->serialize();
+    current.start();
+    SchemaGetter reader(&current.cluster, 300, NullspaceID);
+    SchemaBuilder<SchemaGetter, SchemaNameMapper> restore(reader, global_ctx, tables.databases, tables.mapping);
+    diff.type = SchemaActionType::RecoverTable;
+    for (const auto * info : {&pt, &nt})
+    {
+        diff.table_id = info->id;
+        restore.applyDiff(diff);
+        checkTable(tables, *info, tables.db_id);
+    }
+    for (auto id : {tables.logical, tables.incoming, tables.outgoing, tables.unchanged})
+        EXPECT_FALSE(mustGetSyncedTable(id)->isTombstone());
+    EXPECT_EQ(current.snapshot_reads.load(), 2);
+}
+CATCH
+
+TEST_P(NGramBloomRenameTest, RecoverDatabaseAfterConfigDDL)
+try
+{
+    NGramBloomExchange tables(*this, global_ctx, GetParam() != 3);
+    SchemaDiff diff{};
+    diff.schema_id = tables.db_id;
+    diff.type = SchemaActionType::DropSchema;
+    tables.builder.applyDiff(diff);
+    for (auto id : {tables.logical, tables.incoming, tables.outgoing, tables.unchanged})
+        ASSERT_TRUE(mustGetSyncedTable(id)->isTombstone());
+    auto db = getTiFlashDatabase(tables.db);
+    ASSERT_TRUE(db->isTombstone());
+    // The previous sync could not see the configuration changes made just before DROP DATABASE.
+    for (auto name : {"pt", "nt"})
+        tables.table(name) = afterDDL(tables.table(name));
+    tables.getter.read_tso = 300;
+    diff.type = SchemaActionType::ActionRecoverSchema;
+#ifndef NDEBUG
+    {
+        FailPointHelper::enableFailPoint(FailPoints::exception_before_ngram_metadata_persist);
+        SCOPE_EXIT({ FailPointHelper::disableFailPoint(FailPoints::exception_before_ngram_metadata_persist); });
+        EXPECT_THROW(tables.builder.applyDiff(diff), DB::Exception);
+        EXPECT_TRUE(db->isTombstone());
+        EXPECT_FALSE(tables.databases.exists(tables.db_id));
+    }
+#endif
+    tables.builder.applyDiff(diff);
+    EXPECT_FALSE(db->isTombstone());
+    EXPECT_TRUE(tables.databases.exists(tables.db_id));
+    for (auto id : {tables.logical, tables.incoming, tables.outgoing, tables.unchanged})
+        EXPECT_FALSE(mustGetSyncedTable(id)->isTombstone());
+    for (auto name : {"pt", "nt"})
+        checkTable(tables, tables.table(name), tables.db_id);
+}
+CATCH
+
+TEST_P(NGramBloomRenameTest, RecoverTableFromHistory)
+try
+{
+    NGramBloomExchange tables(*this, global_ctx, GetParam() != 3);
+    const auto initial = tables.table("pt");
+    SchemaDiff diff{};
+    diff.schema_id = tables.db_id;
+    diff.table_id = initial.id;
+    diff.type = SchemaActionType::DropTable;
+    tables.builder.applyDiff(diff);
+    for (auto id : {tables.logical, tables.outgoing, tables.unchanged})
+        ASSERT_TRUE(mustGetSyncedTable(id)->isTombstone());
+    NGramMetadataService archive;
+    archive.history_key = archive.tableKey(tables.db_id, initial.id);
+    archive.latest_info = afterDDL(initial).serialize();
+    archive.start();
+    SchemaGetter getter(&archive.cluster, 300, NullspaceID);
+    SchemaBuilder<SchemaGetter, SchemaNameMapper> restore(getter, global_ctx, tables.databases, tables.mapping);
+    diff.type = SchemaActionType::RecoverTable;
+    restore.applyDiff(diff);
+    for (auto id : {tables.logical, tables.outgoing, tables.unchanged})
+        EXPECT_FALSE(mustGetSyncedTable(id)->isTombstone());
+    checkTable(tables, initial, tables.db_id);
+    EXPECT_EQ(archive.historical_reads.load(), 1);
+}
+CATCH
+
+TEST_P(NGramBloomRenameTest, RecoverTableRetryAfterConfigPersistFailure)
+try
+{
+    NGramBloomExchange tables(*this, global_ctx, GetParam() != 3);
+    auto & info = tables.table("pt");
+    const auto initial = info;
+    SchemaDiff diff{};
+    diff.schema_id = tables.db_id;
+    diff.table_id = initial.id;
+    diff.type = SchemaActionType::DropTable;
+    tables.builder.applyDiff(diff);
+    info = afterDDL(initial);
+    tables.getter.read_tso = 300;
+    diff.type = SchemaActionType::RecoverTable;
+#ifndef NDEBUG
+    {
+        FailPointHelper::enableFailPoint(FailPoints::exception_before_ngram_metadata_persist);
+        SCOPE_EXIT({ FailPointHelper::disableFailPoint(FailPoints::exception_before_ngram_metadata_persist); });
+        EXPECT_THROW(tables.builder.applyDiff(diff), DB::Exception);
+        // All partitions are already live when persistence fails. Retry must still publish the configuration.
+        for (auto id : {tables.logical, tables.outgoing, tables.unchanged})
+            EXPECT_FALSE(mustGetSyncedTable(id)->isTombstone());
+        checkTable(tables, initial, tables.db_id);
+    }
+#endif
+    tables.builder.applyDiff(diff);
+    checkTable(tables, info, tables.db_id);
+}
+CATCH
+
+TEST_P(NGramBloomRenameTest, RecoverDatabaseMixedSnapshots)
+try
+{
+    NGramBloomExchange tables(*this, global_ctx, GetParam() != 3);
+    SchemaDiff diff{};
+    diff.schema_id = tables.db_id;
+    diff.type = SchemaActionType::DropSchema;
+    tables.builder.applyDiff(diff);
+    tables.mapping.emplaceTableID(std::numeric_limits<TableID>::max(), tables.db_id);
+    const auto & pt = tables.table("pt");
+    const auto nt = afterDDL(tables.table("nt"));
+    NGramMetadataService service;
+    WriteBufferFromOwnString db_key;
+    db_key.write("m", 1);
+    EncodeBytes("DBs", db_key);
+    EncodeUInt<UInt64>('h', db_key);
+    EncodeBytes(SchemaGetter::getDBKey(tables.db_id), db_key);
+    service.current[db_key.releaseStr()] = tables.mock.getDBInfoByID(tables.db_id)->serialize();
+    service.current[service.tableKey(tables.db_id, nt.id)] = nt.serialize();
+    service.history_key = service.tableKey(tables.db_id, pt.id);
+    service.latest_info = afterDDL(pt).serialize();
+    service.start();
+    SchemaGetter getter(&service.cluster, 300, NullspaceID);
+    SchemaBuilder<SchemaGetter, SchemaNameMapper> builder(getter, global_ctx, tables.databases, tables.mapping);
+    diff.type = SchemaActionType::ActionRecoverSchema;
+    builder.applyDiff(diff);
+    EXPECT_FALSE(getTiFlashDatabase(tables.db)->isTombstone());
+    for (auto id : {tables.logical, tables.incoming, tables.outgoing, tables.unchanged})
+        EXPECT_FALSE(mustGetSyncedTable(id)->isTombstone());
+    checkTable(tables, pt, tables.db_id);
+    checkTable(tables, nt, tables.db_id);
+    EXPECT_EQ(service.snapshot_reads.load(), 4);
+    EXPECT_EQ(service.historical_reads.load(), 2);
+}
+CATCH
+
+INSTANTIATE_TEST_CASE_P(ConfigDDL, NGramBloomRenameTest, testing::Values(3, 2, 0), [](const auto & param) {
+    return param.param == 3 ? "Set" : param.param == 2 ? "Change" : "Unset";
+});
+
 TEST_F(SchemaSyncTest, NGramBloomUnsetWithPartitionDDL)
 try
 {
@@ -1392,6 +1901,54 @@ try
         stream->readSuffix();
     }
     EXPECT_EQ(values, Strings{"partition_row"});
+}
+CATCH
+
+TEST_F(SchemaSyncTest, NGramBloomDuringCrossDatabaseRenameRecovery)
+try
+{
+    const String db = "ngram_old_db";
+    const String target = "ngram_new_db";
+    auto & mock = MockTiDB::instance();
+    mock.newDataBase(db);
+    mock.newDataBase(target);
+    auto [table_id, partitions] = mock.newPartitionTable(
+        db,
+        "t",
+        ColumnsDescription({{"label", typeFromString("String")}}),
+        10,
+        "",
+        {"p0", "p1"});
+    refreshSchema();
+    for (auto id : partitions)
+        refreshTableSchema(id);
+    auto old_db = std::static_pointer_cast<DatabaseTiFlash>(getTiFlashDatabase(db));
+    auto new_db = getTiFlashDatabase(target);
+    const auto logical_name = mustGetSyncedTable(table_id)->getTableName();
+    // Interrupt the rename immediately after moving the logical table. Both partitions are still in the old DB.
+    mock.renameTableTo(db, "t", target, "moved");
+    old_db->renameTable(global_ctx, logical_name, *new_db, logical_name, target, "moved");
+    for (auto id : partitions)
+        ASSERT_TRUE(old_db->isTableExist(global_ctx, mustGetSyncedTable(id)->getTableName()));
+    auto & remote = mock.getTableByName(target, "moved")->table_info;
+    remote.tiflash_ngram_bloom = {{remote.columns.front().id, 3}};
+    const NGramBloomColumnSizes expected{{remote.columns.front().id, 3}};
+
+    for (size_t attempt = 0; attempt < 2; ++attempt)
+    {
+        SCOPED_TRACE(attempt);
+        resetSchemas();
+        ASSERT_NO_THROW(refreshSchema());
+        for (auto id : partitions)
+        {
+            auto storage = mustGetSyncedTable(id);
+            const auto name = storage->getTableName();
+            EXPECT_FALSE(old_db->isTableExist(global_ctx, name));
+            EXPECT_TRUE(new_db->isTableExist(global_ctx, name));
+            EXPECT_EQ(storage->getTableInfo().getNGramBloomColumns(), expected);
+            EXPECT_EQ(persistedNGramBloomColumns(storage), expected);
+        }
+    }
 }
 CATCH
 
@@ -1644,6 +2201,59 @@ try
     for (auto id : {tables.logical, tables.outgoing, tables.unchanged})
         ASSERT_TRUE(tables.builder.applyTable(tables.db_id, tables.logical, id, false));
     check({});
+}
+CATCH
+
+TEST_F(SchemaSyncTest, NGramBloomRenameAndReplaceTable)
+try
+{
+    NGramBloomExchange tables(*this, global_ctx, true);
+    auto & mock = tables.mock;
+    mock.renameTable(tables.db, "nt", "moved");
+    tables.replayDDL(tables.incoming, SchemaActionType::RenameTable);
+    EXPECT_EQ(mustGetSyncedTable(tables.incoming)->getTableInfo().name, "moved");
+    tables.checkConfig(tables.incoming, tables.trigram);
+
+    mock.truncateTable(tables.db, "moved");
+    const auto truncate = mock.getSchemaDiff(mock.getVersion());
+    ASSERT_TRUE(truncate);
+    tables.builder.applyDiff(*truncate);
+    EXPECT_TRUE(mustGetSyncedTable(tables.incoming)->isTombstone());
+    const auto id = truncate->table_id;
+    ASSERT_TRUE(tables.builder.applyTable(tables.db_id, id, id, false));
+    tables.checkConfig(id, tables.trigram);
+
+    // PARTITION BY and REMOVE PARTITIONING can both replace the logical ID.
+    auto replace = [&](TableID old_id, TableID new_id, SchemaActionType action) {
+        SchemaDiff diff{};
+        diff.type = action;
+        diff.schema_id = tables.db_id;
+        diff.old_schema_id = tables.db_id;
+        diff.old_table_id = old_id;
+        diff.table_id = new_id;
+        ++tables.getter.read_tso;
+        tables.builder.applyDiff(diff);
+        EXPECT_TRUE(mustGetSyncedTable(old_id)->isTombstone());
+    };
+    const auto columns = ColumnsDescription({{"label", typeFromString("String")}});
+    mock.dropTable(global_ctx, tables.db, "moved", false);
+    auto [logical, parts] = mock.newPartitionTable(tables.db, "moved", columns, 30, "", {"a", "b"});
+    mock.getTableByName(tables.db, "moved")->table_info.tiflash_ngram_bloom = tables.trigram;
+    replace(id, logical, SchemaActionType::ActionAlterTablePartitioning);
+    tables.checkConfig(logical, tables.trigram);
+    for (auto part : parts)
+    {
+        ASSERT_TRUE(tables.builder.applyTable(tables.db_id, logical, part, false));
+        tables.checkConfig(part, tables.trigram);
+    }
+    mock.dropTable(global_ctx, tables.db, "moved", false);
+    const auto standalone = mock.newTable(tables.db, "moved", columns, 40, "");
+    mock.getTableByName(tables.db, "moved")->table_info.tiflash_ngram_bloom = tables.trigram;
+    replace(logical, standalone, SchemaActionType::ActionRemovePartitioning);
+    for (auto part : parts)
+        EXPECT_TRUE(mustGetSyncedTable(part)->isTombstone());
+    ASSERT_TRUE(tables.builder.applyTable(tables.db_id, standalone, standalone, false));
+    tables.checkConfig(standalone, tables.trigram);
 }
 CATCH
 
