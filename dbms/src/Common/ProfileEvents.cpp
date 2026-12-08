@@ -111,6 +111,7 @@
                                                \
     M(FileFSync)                               \
                                                \
+    M(DMFileNGramBloomReadBytes)               \
     M(DMFileFilterNoFilter)                    \
     M(DMFileFilterAftPKAndPackSet)             \
     M(DMFileFilterAftRoughSet)                 \
