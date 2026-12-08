@@ -77,7 +77,7 @@ public:
         const ColumnDefines & table_column_defines,
         const Context & context,
         const LoggerPtr & tracing_logger,
-        bool enable_ngram = false);
+        bool enable_ngram);
 
     // Rough set operator
     RSOperatorPtr rs_operator;
